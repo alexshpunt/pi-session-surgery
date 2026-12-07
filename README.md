@@ -134,6 +134,9 @@ Put the file at either location:
 The project value overrides the global value. An invalid setting disables automatic surgery for that
 session instead of running with a guessed value.
 
+In Herdr (Pierdr), Settings → Pi extensions → Session Surgery edits the same two files. The package
+declares `herdrSettings` in `package.json` and ships `src/settings-adapter.mjs` for it; Pi itself does not use either.
+
 ## Commands
 
 ```text

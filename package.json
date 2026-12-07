@@ -27,6 +27,10 @@
       "./src/index.ts"
     ]
   },
+  "herdrSettings": {
+    "contract": 1,
+    "adapter": "./src/settings-adapter.mjs"
+  },
   "scripts": {
     "test": "vitest run",
     "test:integration": "node --test tests/*.integration.mjs",

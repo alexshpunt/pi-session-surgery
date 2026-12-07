@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a settings page for Herdr Settings: the package declares `herdrSettings` and ships `src/settings-adapter.mjs`, which edits `autoAfterCompaction` in the same global and project files `config.ts` reads.
 - Drop display-only extension records when trimming: terminal cards, foreman decision cards and tool start times of removed tool calls. Terminal notices keep their content and session identity but no longer carry a copy of the terminal output. These records kept trimmed sessions at several megabytes.
 - Run the boundary integration tests through RPC. The PTY runner stopped Pi before the trim in a later `agent_settled` handler finished, so the settlement cases failed.
 
