@@ -19,7 +19,7 @@ const ROWS = [
 
 const schema = {
   version: 1,
-  extension: { id: "pi-session-surgery", title: "Session Surgery", description: "Keep long Pi sessions small on disk.", storage: "session-surgery.json" },
+  extension: { id: "pi-session-surgery", title: "Session Surgery", description: "Keep long Pi sessions small on disk.", icon: "layers", storage: "session-surgery.json" },
   scopes: SCOPES,
   sections: [{ id: "automatic", title: "Automatic surgery", rows: ROWS.map(({ valid, ...row }) => row) }],
 };
