@@ -36,14 +36,17 @@ a plain transcript without tool history.
 - Automatic surgery runs after Pi saves a new compaction. Pi awaits the trim at the compaction
   event, the next turn start, or agent settlement.
 - The session keeps its file and ID. No turn is aborted, replayed or resumed.
-- Before replacement, Pi must build identical context from the original and rewritten files,
-  including the system checkpoint, tool declarations and retained tool exchanges.
+- Before replacement, the live Pi session, the original file and the proposed replacement must
+  agree on the model context, including the system checkpoint, tool declarations and retained tool
+  exchanges.
 - The source bytes must still match the snapshot. Navigating to another leaf or switching sessions
   cancels the prepared rewrite.
 - Entries appended during preparation keep their original IDs and parents. A reference to discarded
   history prevents replacement.
 - An old missing-parent record can be removed only when the latest complete checkpoint hides it
   from the model. Visible broken history is kept; missing parents are never guessed.
+- Automatic surgery can drop complete blank or NUL-only lines after the session header. These
+  lines cannot contain a Pi record. A malformed record with other bytes still blocks the rewrite.
 - Invalid retained history or a missing compaction boundary turns automatic surgery off for the
   loaded session after one notification.
 - A prepared replacement that is not used is deleted.
@@ -96,14 +99,15 @@ in multiple processes: another process does not participate in the commit.
 Compacted session trimmed: 2367 KB → 148 KB
 ```
 
-The status line carries the before and after file size. It appears after Pi rebuilds the compacted
-chat; switching sessions before it appears cancels the notice. The session name, its ID and its file
-stay the same, so nothing in the transcript looks like a resumed session.
+The notice carries the before and after file size. For Pi's built-in compaction it appears after Pi
+rebuilds the compacted chat; switching sessions cancels the notice. In RPC mode Pi sends the same
+notice to the client.
 
-If Pi cannot point the live session at a rewritten file, automatic surgery turns itself off for that
-session and says so, instead of falling back to a switch. Validation failures also turn it off with
-one short explanation. Loading the session again re-enables the configured behavior; unrecoverable
-history needs investigation before retrying.
+If the configuration is invalid or Pi cannot reload the rewritten file in place, the first
+compaction reports why automatic surgery is disabled. Neither case falls back to a switch.
+Validation and I/O failures turn surgery off for the loaded session with one short explanation.
+If the file changed during preparation, surgery leaves it alone and can try again at the next
+compaction. If the rewrite would not save space, surgery reports that and leaves the file alone.
 
 ## Manual surgery behavior
 
