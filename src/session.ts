@@ -563,7 +563,11 @@ export function commitInPlace(
   activeBranch(replacement);
   const context = (session: ParsedSession) => buildSessionContext(session.entries as PiSessionEntry[]);
   const originalContext = context(original);
-  if (liveContext && !isDeepStrictEqual(liveContext, originalContext)) {
+  // Pi keeps optional fields such as toolResult.usage as undefined in memory. JSONL omits
+  // those fields, so compare the persisted representation only when strict equality fails.
+  const persisted = (value: ReturnType<typeof buildSessionContext>) => JSON.parse(JSON.stringify(value));
+  if (liveContext && !isDeepStrictEqual(liveContext, originalContext) &&
+      !isDeepStrictEqual(persisted(liveContext), persisted(originalContext))) {
     fail("the live manager and disk disagree on Pi's current context", "the live context differs from the session file");
   }
   if (!isDeepStrictEqual(originalContext, context(replacement))) {
