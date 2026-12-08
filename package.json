@@ -45,7 +45,7 @@
   },
   "devDependencies": {
     "@alexshp/pi-compact": "https://codeload.github.com/alexshpunt/pi-compact/tar.gz/01feb2ebc1d9852e720dac65e972c585b2775bab",
-    "@earendil-works/pi-coding-agent": "1.4.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.4.0",
     "@types/node": "^26.6.5",
     "pi-coding-agent-test": "0.1.4",
