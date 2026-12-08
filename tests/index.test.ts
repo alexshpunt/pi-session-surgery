@@ -413,7 +413,7 @@ test("does not replace the file if an appended entry references discarded histor
   expect(await readFile(sourcePath, "utf8")).toBe(sourceWithAppend);
   expect(await leftoverReplacements(sourcePath)).toEqual([]);
 });
-test("ignores a compaction that is no longer in the active branch", async () => {
+test("reports a compaction that is no longer in the active branch", async () => {
   const { handlers } = createPi();
   const sourcePath = await sessionFile();
   const before = await readFile(sourcePath, "utf8");
@@ -423,7 +423,8 @@ test("ignores a compaction that is no longer in the active branch", async () => 
   await handlers.get("session_compact")?.({ compactionEntry: { id: "not-in-this-session" } }, live.ctx);
 
   expect(live.reopened).toEqual([]);
-  expect(live.notified).toEqual([]);
+  await settle(() => expect(live.notified.map((notice) => notice.level)).toEqual(["warning"]));
+  expect(live.notified[0].message).toContain("active branch");
   expect(await readFile(sourcePath, "utf8")).toBe(before);
 });
 
@@ -453,7 +454,8 @@ test("leaves a session that kept all its history alone", async () => {
   }
 
   expect(live.reopened).toEqual([]);
-  expect(live.notified).toEqual([]);
+  await settle(() => expect(live.notified.map((notice) => notice.level)).toEqual(["info"]));
+  expect(live.notified[0].message).toContain("save space");
   expect(await readFile(keepingPath, "utf8")).toBe(before);
   expect(await leftoverReplacements(keepingPath)).toEqual([]);
 });
@@ -481,8 +483,10 @@ test("keeps automatic surgery off when Pi cannot reopen the live file", async ()
   const live = createLiveContext(sourcePath, { reopenable: false });
 
   handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, live.ctx);
-  expect(live.notified.map((notice) => notice.level)).toEqual(["warning"]);
+  expect(live.notified).toHaveLength(0);
 
+  await handlers.get("session_compact")?.({ compactionEntry: { id: "c1" } }, live.ctx);
+  await settle(() => expect(live.notified.map((notice) => notice.level)).toEqual(["warning"]));
   await handlers.get("session_compact")?.({ compactionEntry: { id: "c1" } }, live.ctx);
 
   expect(live.notified).toHaveLength(1);

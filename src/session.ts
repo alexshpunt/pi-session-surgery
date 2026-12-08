@@ -50,42 +50,50 @@ export function parseSession(raw: Buffer, sourcePath: string): ParsedSession {
   return parseSessionRecords(raw, sourcePath, false);
 }
 
-/** Only automatic input may contain old orphans; every replacement must pass strict parsing. */
-function parseSessionRecords(raw: Buffer, sourcePath: string, allowMissingParents: boolean): ParsedSession {
+/** Only the live input may have old orphans or empty physical records; replacements stay strict. */
+function parseSessionRecords(raw: Buffer, sourcePath: string, liveInput: boolean): ParsedSession {
   const text = raw.toString("utf8");
-  if (!text.endsWith("\n")) fail(`${sourcePath}: JSONL must end with a newline`);
+  if (!text.endsWith("\n")) fail(`${sourcePath}: JSONL must end with a newline`, "the session file ends with an incomplete record");
   const lines = text.split("\n").slice(0, -1);
-  if (lines.length === 0) fail(`${sourcePath}: empty session`);
 
-  const parsed = lines.map((line, index) => {
-    if (!line.trim()) fail(`${sourcePath}: blank line ${index + 1}`);
+  const parsed: SessionEntry[] = [];
+  for (const [index, line] of lines.entries()) {
+    // Pi ignores these lines on reopen. A full NUL line has no entry to preserve, unlike a
+    // partial JSON record, which may contain history the live manager still knows about.
+    if (liveInput && index > 0 && (!line.trim() || /^\0+\r?$/u.test(line))) continue;
+    const invalid = (reason: string): never => fail(`${sourcePath}: ${reason}`, reason);
+    if (!line.trim()) invalid(`blank JSONL line ${index + 1}`);
+    let value: unknown;
     try {
-      return JSON.parse(line) as SessionEntry;
-    } catch (error) {
-      fail(`${sourcePath}: invalid JSON at line ${index + 1}: ${String(error)}`);
+      value = JSON.parse(line);
+    } catch {
+      invalid(`invalid JSONL at line ${index + 1}`);
     }
-  });
+    if (!value || typeof value !== "object" || Array.isArray(value) || !("type" in value) ||
+      typeof value.type !== "string") return invalid(`invalid session record at line ${index + 1}`);
+    parsed.push(value as SessionEntry);
+  }
 
   const header = parsed[0];
-  if (header.type !== "session" || typeof header.id !== "string") {
-    fail(`${sourcePath}: first line must be a session header with an id`);
+  if (header?.type !== "session" || typeof header.id !== "string") {
+    fail(`${sourcePath}: first line must be a session header with an id`, "the session header is invalid");
   }
 
   const entries = parsed.slice(1);
   const ids = new Set<string>();
   for (const [index, entry] of entries.entries()) {
     if (typeof entry.id !== "string" || entry.id.length === 0) {
-      fail(`${sourcePath}: entry ${index + 2} has no id`);
+      fail(`${sourcePath}: entry ${index + 2} has no id`, "a session record has no ID");
     }
-    if (ids.has(entry.id!)) fail(`${sourcePath}: duplicate entry id ${entry.id}`);
+    if (ids.has(entry.id!)) fail(`${sourcePath}: duplicate entry id ${entry.id}`, "the session contains duplicate record IDs");
     ids.add(entry.id!);
     if (typeof entry.parentId !== "string" && entry.parentId !== null) {
-      fail(`${sourcePath}: entry ${entry.id} has invalid parentId`);
+      fail(`${sourcePath}: entry ${entry.id} has invalid parentId`, "a session record has an invalid parent");
     }
   }
 
   for (const entry of entries) {
-    if (!allowMissingParents && entry.parentId !== null && !ids.has(entry.parentId!)) {
+    if (!liveInput && entry.parentId !== null && !ids.has(entry.parentId!)) {
       fail(`${sourcePath}: entry ${entry.id} points to missing parent ${entry.parentId}`, "retained history has a missing parent");
     }
   }
@@ -531,6 +539,7 @@ export function commitInPlace(
   replacementPath: string,
   snapshot: ParsedSession,
   expectedLeaf: string | null,
+  liveContext?: ReturnType<typeof buildSessionContext>,
 ): number {
   const current = readFileSync(sourcePath);
   if (!current.subarray(0, snapshot.raw.byteLength).equals(snapshot.raw)) {
@@ -553,7 +562,11 @@ export function commitInPlace(
   activeBranch(original);
   activeBranch(replacement);
   const context = (session: ParsedSession) => buildSessionContext(session.entries as PiSessionEntry[]);
-  if (!isDeepStrictEqual(context(original), context(replacement))) {
+  const originalContext = context(original);
+  if (liveContext && !isDeepStrictEqual(liveContext, originalContext)) {
+    fail("the live manager and disk disagree on Pi's current context", "the live context differs from the session file");
+  }
+  if (!isDeepStrictEqual(originalContext, context(replacement))) {
     fail("replacement would change Pi's current context", "the replacement would change the current context");
   }
   if (appended.byteLength > 0) appendFileSync(replacementPath, appended);

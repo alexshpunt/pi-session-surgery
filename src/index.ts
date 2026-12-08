@@ -1,7 +1,7 @@
 import { stat, unlink } from "node:fs/promises";
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { loadSessionSurgeryConfig } from "./config.ts";
 
@@ -226,32 +226,48 @@ async function trimAfterCompaction(
   isCurrent: () => boolean,
   notify: ExtensionContext["ui"]["notify"],
 ): Promise<void> {
-  const sourcePath = ctx.sessionManager.getSessionFile();
-  const sessionId = ctx.sessionManager.getSessionId();
-  if (!sourcePath) throw new Error("The current session is not persisted to a file");
+  const manager = ctx.sessionManager;
+  const sourcePath = manager.getSessionFile();
+  const sessionId = manager.getSessionId();
+  if (!sourcePath) {
+    notify("Compacted session not trimmed: this session is not saved to a file.", "warning");
+    return;
+  }
+  const sameSession = () => isCurrent() && manager.getSessionFile() === sourcePath && manager.getSessionId() === sessionId;
 
   const snapshot = await readSessionPrefix(sourcePath);
-  if (!isCurrent() || ctx.sessionManager.getSessionFile() !== sourcePath ||
-    ctx.sessionManager.getSessionId() !== sessionId ||
-    ctx.sessionManager.getLeafId() !== (snapshot.entries.at(-1)?.id ?? null)) return;
+  if (!sameSession()) return;
+  if (manager.getLeafId() !== (snapshot.entries.at(-1)?.id ?? null)) throw new SessionChangedError(sourcePath);
+
   const branch = activeBranch(snapshot);
-  if (!branch.some((entry) => entry.type === "compaction" && entry.id === compactionId)) {
+  const latest = [...branch].reverse().find((entry) => entry.type === "compaction");
+  if (latest?.id !== compactionId) {
     if (branch[0]?.parentId && snapshot.entries.some((entry) => entry.id === compactionId)) {
       throw new SessionValidationError("active history cannot reach its compaction", "retained history has a missing parent");
     }
+    notify("Compacted session not trimmed: that checkpoint is no longer the latest on the active branch.", "warning");
     return;
   }
 
   const replacementPath = replacementSessionPath(sourcePath);
   try {
     const replacement = await writeReplacementSession(replacementPath, buildCompactionCheckpoint(snapshot));
-    if (replacement.byteLength >= snapshot.sourceSize) return;
-    if (!isCurrent() || ctx.sessionManager.getSessionFile() !== sourcePath ||
-      ctx.sessionManager.getSessionId() !== sessionId || !supportsInPlaceTrim(ctx)) return;
+    if (!sameSession()) return;
+    if (replacement.byteLength >= snapshot.sourceSize) {
+      notify("Compacted session not trimmed: the rewrite would not save space.", "info");
+      return;
+    }
+    const liveManager = liveSessionManager(ctx);
+    if (!liveManager.setSessionFile) {
+      notify("Compacted session not trimmed: this Pi cannot reload the rewritten session file.", "warning");
+      return;
+    }
 
     // No await between the final source/leaf/context checks, rename and live-manager reload.
-    const carried = commitInPlace(sourcePath, replacementPath, snapshot, ctx.sessionManager.getLeafId());
-    liveSessionManager(ctx).setSessionFile?.(sourcePath);
+    const leaf = manager.getLeafId();
+    const context = buildSessionContext(manager.getEntries(), leaf);
+    const carried = commitInPlace(sourcePath, replacementPath, snapshot, leaf, context);
+    liveManager.setSessionFile(sourcePath);
     notify(
       `Compacted session trimmed: ${formatBytes(snapshot.sourceSize)} → ${formatBytes(replacement.byteLength + carried)}`,
       "info",
@@ -267,30 +283,48 @@ export default function register(pi: ExtensionAPI): void {
   let generation = 0;
   const observedCompactions = new Set<string>();
   let requestedCompaction: { id: string; file: string | undefined; sessionId: string } | undefined;
-  let pending: { id: string; ctx: ExtensionContext; generation: number } | undefined;
+  let pending: { id: string; ctx: ExtensionContext; generation: number; deferNotice: boolean } | undefined;
   let trimming: Promise<void> | undefined;
+  let startupRefusal: Parameters<ExtensionContext["ui"]["notify"]> | undefined;
   const notices: Array<() => void> = [];
+
+  const notifyFor = (ctx: ExtensionContext, inGeneration: number, defer: boolean): ExtensionContext["ui"]["notify"] =>
+    (...args) => {
+      const sessionId = ctx.sessionManager.getSessionId();
+      const show = () => {
+        if (generation === inGeneration && ctx.sessionManager.getSessionId() === sessionId) ctx.ui.notify(...args);
+      };
+      if (defer) notices.push(show);
+      else show();
+    };
+
+  const flushNotices = (): void => {
+    const ready = notices.splice(0);
+    if (ready.length) setTimeout(() => { for (const show of ready) show(); }, 0);
+  };
 
   pi.on("session_start", (_event, ctx) => {
     generation += 1;
     pending = undefined;
     observedCompactions.clear();
     requestedCompaction = undefined;
+    startupRefusal = undefined;
     try {
       autoAfterCompaction = loadSessionSurgeryConfig(ctx.cwd, getAgentDir(), ctx.isProjectTrusted()).autoAfterCompaction;
     } catch (error) {
       autoAfterCompaction = false;
-      ctx.ui.notify(`Automatic session surgery disabled: ${String(error)}`, "error");
+      const reason = error instanceof Error ? error.message : "cannot load the configuration";
+      startupRefusal = [`Automatic session surgery disabled: ${reason}.`, "error"];
     }
     if (autoAfterCompaction && !supportsInPlaceTrim(ctx)) {
       autoAfterCompaction = false;
-      ctx.ui.notify(
+      startupRefusal = [
         "Automatic session surgery is off: this Pi cannot point the live session at a rewritten file.",
         "warning",
-      );
+      ];
     }
     // Navigation to any existing branch must not look like a new compaction.
-    if (autoAfterCompaction) {
+    if (autoAfterCompaction || startupRefusal) {
       for (const entry of ctx.sessionManager.getEntries()) {
         if (entry.type === "compaction") observedCompactions.add(entry.id);
       }
@@ -304,20 +338,15 @@ export default function register(pi: ExtensionAPI): void {
         const request = pending;
         pending = undefined;
         const isCurrent = () => generation === request.generation && autoAfterCompaction;
-        // Pi rebuilds its chat after session_compact handlers return. Render notices afterwards,
-        // without delaying the commit or leaking them into a different loaded session.
-        const notify: ExtensionContext["ui"]["notify"] = (...args) => {
-          const sessionId = request.ctx.sessionManager.getSessionId();
-          notices.push(() => {
-            if (generation === request.generation && request.ctx.sessionManager.getSessionId() === sessionId) {
-              request.ctx.ui.notify(...args);
-            }
-          });
-        };
+        const notify = notifyFor(request.ctx, request.generation, request.deferNotice);
         try {
           await trimAfterCompaction(request.id, request.ctx, isCurrent, notify);
         } catch (error) {
-          if (!isCurrent() || isStaleContextError(error) || error instanceof SessionChangedError) continue;
+          if (!isCurrent() || isStaleContextError(error)) continue;
+          if (error instanceof SessionChangedError) {
+            notify("Compacted session not trimmed: the session file changed while preparing the rewrite.", "warning");
+            continue;
+          }
           autoAfterCompaction = false;
           pending = undefined;
           const reason = error instanceof SessionValidationError ? error.reason : "the session file could not be read or rewritten";
@@ -330,29 +359,38 @@ export default function register(pi: ExtensionAPI): void {
     }
   };
 
-  const requestTrim = async (id: string, ctx: ExtensionContext): Promise<void> => {
-    if (!autoAfterCompaction) return;
+  const requestTrim = async (id: string, ctx: ExtensionContext, deferNotice: boolean): Promise<void> => {
+    if (!autoAfterCompaction) {
+      // GUI RPC can start before its viewer subscribes. Explain the refusal when a checkpoint
+      // actually needs trimming, once per loaded session, rather than at process startup.
+      if (startupRefusal) {
+        notifyFor(ctx, generation, deferNotice)(...startupRefusal);
+        startupRefusal = undefined;
+        flushNotices();
+      }
+      return;
+    }
     observedCompactions.add(id);
     const file = ctx.sessionManager.getSessionFile();
     const sessionId = ctx.sessionManager.getSessionId();
     if (id !== requestedCompaction?.id || file !== requestedCompaction.file || sessionId !== requestedCompaction.sessionId) {
       requestedCompaction = { id, file, sessionId };
-      pending = { id, ctx, generation };
+      pending = { id, ctx, generation, deferNotice };
       if (!trimming) trimming = runPendingTrim();
     }
     await trimming;
-    const ready = notices.splice(0);
-    if (ready.length) setTimeout(() => { for (const notify of ready) notify(); }, 0);
+    flushNotices();
   };
 
   pi.on("session_compact", async (event, ctx) => {
-    await requestTrim(event.compactionEntry.id, ctx);
+    // Pi rebuilds its TUI chat after these handlers return.
+    await requestTrim(event.compactionEntry.id, ctx, true);
   });
 
   const detectCompaction = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
-    if (!autoAfterCompaction) return;
+    if (!autoAfterCompaction && !startupRefusal) return;
     const id = latestCompactionId(ctx);
-    if (id && !observedCompactions.has(id)) await requestTrim(id, ctx);
+    if (id && !observedCompactions.has(id)) await requestTrim(id, ctx, false);
   };
 
   // Boundary handlers return drafts. Pi persists them only after all handlers finish, so inspect
