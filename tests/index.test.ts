@@ -460,6 +460,62 @@ test("leaves a session that kept all its history alone", async () => {
   expect(await leftoverReplacements(keepingPath)).toEqual([]);
 });
 
+test("reports that a session has no file to rewrite", async () => {
+  const { handlers } = createPi();
+  const live = createLiveContext(await sessionFile());
+  live.ctx.sessionManager.getSessionFile = () => undefined;
+
+  handlers.get("session_start")?.({ reason: "startup" }, live.ctx);
+  await handlers.get("session_compact")?.({ compactionEntry: { id: "c1" } }, live.ctx);
+
+  await settle(() => expect(live.notified.map((notice) => notice.level)).toEqual(["warning"]));
+  expect(live.notified[0].message).toContain("not saved to a file");
+  expect(live.reopened).toEqual([]);
+});
+
+test("reports a changed file and still trims at the next checkpoint", async () => {
+  const { handlers } = createPi();
+  const sourcePath = await sessionFile();
+  const live = createLiveContext(sourcePath);
+  const manager = live.ctx.sessionManager;
+  handlers.get("session_start")?.({ reason: "startup" }, live.ctx);
+  sessionHooks.afterReplacementWritten = async () => {
+    sessionHooks.afterReplacementWritten = undefined;
+    const raw = await readFile(sourcePath, "utf8");
+    // A competing file rewrite changed the prefix, but not the session's current context.
+    await writeFile(sourcePath, raw.replace("\n", "\n\n"));
+  };
+
+  await handlers.get("session_compact")?.({ compactionEntry: { id: "c1" } }, live.ctx);
+  await settle(() => expect(live.notified.map((notice) => notice.level)).toEqual(["warning"]));
+  expect(live.notified[0].message).toContain("session file changed");
+  expect(live.reopened).toEqual([]);
+  expect(await readFile(sourcePath, "utf8")).toContain("\n\n");
+  expect(await leftoverReplacements(sourcePath)).toEqual([]);
+
+  manager.appendModelChange("fixture", "fixture-model");
+  const nextId = manager.appendCompaction("Next checkpoint", "u2", 10000);
+  await handlers.get("session_compact")?.({ compactionEntry: { id: nextId } }, live.ctx);
+  await settle(() => expect(live.notified.map((notice) => notice.level), JSON.stringify(live.notified)).toEqual(["warning", "info"]));
+  expect(live.reopened).toEqual([sourcePath]);
+});
+
+test("refuses a rewrite when the on-disk context differs from the live session", async () => {
+  const { handlers } = createPi();
+  const sourcePath = await sessionFile();
+  const live = createLiveContext(sourcePath);
+  const changed = sessionFixtureText().replace("second question", "changed retained question");
+  await writeFile(sourcePath, changed);
+
+  handlers.get("session_start")?.({ reason: "startup" }, live.ctx);
+  await handlers.get("session_compact")?.({ compactionEntry: { id: "c1" } }, live.ctx);
+
+  await settle(() => expect(live.notified.map((notice) => notice.level)).toEqual(["error"]));
+  expect(live.notified[0].message).toContain("live context differs");
+  expect(await readFile(sourcePath, "utf8")).toBe(changed);
+  expect(live.reopened).toEqual([]);
+});
+
 test("reports a session file it cannot read instead of rewriting it", async () => {
   const { handlers } = createPi();
   const sourcePath = await sessionFile();
