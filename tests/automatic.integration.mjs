@@ -8,10 +8,62 @@ import { fileURLToPath } from "node:url";
 import { PiIntegrationTest, assistantMessage, getToolCallNames, getToolExecution, text, toolCall } from "pi-coding-agent-test";
 
 const fixture = fileURLToPath(new URL("./fixtures/automatic-probe.ts", import.meta.url));
+const compact = fileURLToPath(new URL("../node_modules/@alexshp/pi-compact/index.ts", import.meta.url));
 const artifacts = fileURLToPath(new URL("../.tmp/test-runs", import.meta.url));
 const call = (id, name, args) => assistantMessage([
   toolCall({ id, name, arguments: args }),
 ], { stopReason: "toolUse" });
+
+test("compact tool trims with an undefined live tool usage and continues", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "pi-surgery-integration-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await mkdir(join(cwd, ".pi"));
+  await writeFile(join(cwd, ".pi/settings.json"), JSON.stringify({
+    compaction: { enabled: false, keepRecentTokens: 200 },
+  }));
+  const marker = "Historical evidence only needed before the authored checkpoint.";
+  await writeFile(join(cwd, "history.txt"), `${marker}\n`.repeat(500));
+  const result = await new PiIntegrationTest({
+    testName: "automatic-compact-tool",
+    cwd,
+    artifactsDir: artifacts,
+    extensions: [compact, fixture],
+    tools: ["read", "compact", "write"],
+    rawMode: false,
+    isolateUserResources: false,
+    piCommand: process.env.PI_SURGERY_TEST_PI ?? "pi",
+    environment: {
+      PI_CODING_AGENT_DIR: join(cwd, "agent"),
+      PI_SURGERY_TEST_COMPACTIONS: "0",
+    },
+    conversation: [
+      call("history", "read", { path: "history.txt" }),
+      call("handoff", "compact", { summary: "History reviewed. Proceed with implementation." }),
+      call("result", "write", { path: "result.txt", content: "done" }),
+      assistantMessage([text("Implementation finished.")]),
+    ],
+  }).run("Review history.txt, save a compact checkpoint, then implement the result.");
+
+  const observations = (await readFile(join(cwd, "surgery-probe.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  const before = observations.find((entry) => entry.event === "before-trim");
+  const after = observations.find((entry) => entry.event === "compacted");
+  assert.ok(before?.file && after, "the real tool emitted a persisted native checkpoint");
+  assert.equal(before.reason, "manual");
+  assert.equal(before.compactResultHasUndefinedUsage, true, "retained the live tool result that differs from its JSONL record");
+  assert.equal(after.persistedContextUnchanged, true);
+  assert.equal(after.file, before.file);
+  assert.equal(after.leaf, before.leaf);
+  assert.equal(after.sessionId, before.sessionId);
+  assert.ok(after.size < before.size, `${before.size} -> ${after.size}`);
+  assert.ok(observations.some((entry) => entry.event === "notification" && entry.level === "info"));
+  assert.ok(result.tuiRenderedOutput.includes("Compacted session trimmed:"), "Pi rendered the success notice");
+  assert.equal(observations.some((entry) => entry.event === "notification" && entry.level === "error"), false);
+  assert.equal(getToolExecution(result, "handoff").isError, false);
+  assert.equal(getToolExecution(result, "result").isError, false);
+  assert.equal(await readFile(join(cwd, "result.txt"), "utf8"), "done");
+  assert.equal((await readFile(join(cwd, "session-final.jsonl"), "utf8")).includes(marker), false);
+  assert.equal(result.exitCode, 0);
+});
 
 for (const scenario of ["normal", "orphan", "broken-checkpoint"]) {
   const recoverOrphan = scenario === "orphan";

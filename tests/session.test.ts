@@ -1,12 +1,13 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, buildSessionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   buildCompactionCheckpoint,
   buildSlimSession,
+  commitInPlace,
   parseSession,
   replacementSessionPath,
   serializeSession,
@@ -108,6 +109,34 @@ function contents(entries: SessionEntry[]): string[] {
     return [`${entry.message?.role}: ${value}`];
   });
 }
+
+test.each(["omitted", "present"] as const)("committing with %s tool usage in the live context", async (usage) => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-surgery-commit-"));
+  temporaryDirectories.push(directory);
+  const source = join(directory, "source.jsonl");
+  const replacement = join(directory, "replacement.jsonl");
+  const original = parse();
+  const checkpoint = serializeSession(buildCompactionCheckpoint(original));
+  await writeFile(source, original.raw);
+  await writeFile(replacement, checkpoint);
+
+  const manager = SessionManager.open(source);
+  const leaf = manager.getLeafId();
+  const liveContext = buildSessionContext(manager.getEntries(), leaf);
+  const result = liveContext.messages.find((message) => message.role === "toolResult");
+  expect(result).toBeDefined();
+  Object.assign(result!, { usage: usage === "omitted" ? undefined : { totalTokens: 1 } });
+
+  if (usage === "omitted") {
+    expect(commitInPlace(source, replacement, original, leaf, liveContext)).toBe(0);
+    expect(await readFile(source)).toEqual(checkpoint);
+  } else {
+    expect(() => commitInPlace(source, replacement, original, leaf, liveContext)).toThrow(
+      "the live manager and disk disagree on Pi's current context",
+    );
+    expect(await readFile(source)).toEqual(original.raw);
+  }
+});
 
 describe("session surgery", () => {
   test("automatic checkpoint drops everything the model cannot see and keeps the rest unchanged", () => {

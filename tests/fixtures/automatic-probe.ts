@@ -44,7 +44,7 @@ export default function probe(pi: ExtensionAPI): void {
   });
 
   // Register before surgery so these measurements precede its awaited rewrite.
-  pi.on("session_compact", (_event, ctx) => {
+  pi.on("session_compact", (event, ctx) => {
     if (!injected && process.env.PI_SURGERY_TEST_ORPHAN === "1") {
       // This intentional corruption is restricted to the test's private workspace and session.
       if (!ctx.cwd.startsWith(join(tmpdir(), "pi-surgery-integration-"))) throw new Error("Not a private test workspace");
@@ -80,7 +80,13 @@ export default function probe(pi: ExtensionAPI): void {
       damaged = true;
     }
     beforeContext = structuredClone(contextOf(ctx));
-    record(ctx, "before-trim", snapshot(ctx));
+    record(ctx, "before-trim", {
+      ...snapshot(ctx),
+      reason: event.reason,
+      compactResultHasUndefinedUsage: beforeContext.messages.some((message) =>
+        message.role === "toolResult" && message.toolName === "compact" &&
+        Object.hasOwn(message, "usage") && message.usage === undefined),
+    });
   });
 
   register(pi);
@@ -115,6 +121,10 @@ export default function probe(pi: ExtensionAPI): void {
     record(ctx, "compacted", {
       ...snapshot(ctx),
       contextUnchanged: isDeepStrictEqual(beforeContext, contextOf(ctx)),
+      persistedContextUnchanged: isDeepStrictEqual(
+        JSON.parse(JSON.stringify(beforeContext)),
+        JSON.parse(JSON.stringify(contextOf(ctx))),
+      ),
     });
   });
 
