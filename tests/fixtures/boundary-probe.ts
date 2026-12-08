@@ -1,8 +1,8 @@
-import { appendFileSync, copyFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { buildSessionContext, type BoundaryResult, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, type BoundaryResult, type ExtensionAPI, type ExtensionContext, type SessionBoundaryDraft, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import register from "../../src/index.ts";
 
@@ -12,10 +12,20 @@ export default function probe(pi: ExtensionAPI): void {
   const retainNone = process.env.PI_SURGERY_TEST_RETAIN_NONE === "1";
   const continueRun = process.env.PI_SURGERY_TEST_CONTINUE !== "0";
   const rounds = Number(process.env.PI_SURGERY_TEST_COMPACTIONS ?? 3);
+  const refusal = process.env.PI_SURGERY_TEST_REFUSAL;
   let round = 0;
   let ready = false;
   let seen: string | undefined;
-  let before: { checkpoint: string; context: ReturnType<typeof buildSessionContext> } | undefined;
+  const visibleHistory = (manager: SessionManager) => manager.buildContextEntries()
+    .filter((entry) => entry.type === "message" && entry.message.role !== "system" ||
+      entry.type === "compaction" || entry.type === "branch_summary" ||
+      entry.type === "custom_message" && entry.display)
+    .map(({ parentId: _parent, ...entry }) => entry);
+  let before: {
+    checkpoint: string;
+    context: ReturnType<typeof buildSessionContext>;
+    visible: ReturnType<typeof visibleHistory>;
+  } | undefined;
 
   const record = (ctx: ExtensionContext, event: string, data: object = {}): void => {
     appendFileSync(join(ctx.cwd, "boundary-probe.jsonl"), JSON.stringify({ event, ...data }) + "\n");
@@ -24,9 +34,7 @@ export default function probe(pi: ExtensionAPI): void {
     buildSessionContext(ctx.sessionManager.getEntries(), ctx.sessionManager.getLeafId());
   const snapshot = (ctx: ExtensionContext) => {
     const file = ctx.sessionManager.getSessionFile();
-    const entries = file && existsSync(file)
-      ? readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(1)
-      : [];
+    const entries = file && existsSync(file) ? SessionManager.open(file).getEntries() : [];
     return {
       file, sessionId: ctx.sessionManager.getSessionId(), leaf: ctx.sessionManager.getLeafId(),
       size: file && existsSync(file) ? statSync(file).size : 0,
@@ -38,17 +46,41 @@ export default function probe(pi: ExtensionAPI): void {
     const checkpoint = [...ctx.sessionManager.getBranch()].reverse().find((entry) => entry.type === "compaction");
     if (!checkpoint || checkpoint.id === seen) return;
     seen = checkpoint.id;
-    before = { checkpoint: checkpoint.id, context: structuredClone(contextOf(ctx)) };
+    if (refusal === "padding" || refusal === "invalid-json") {
+      const file = ctx.sessionManager.getSessionFile();
+      if (!file) throw new Error("No private fixture session");
+      const raw = readFileSync(file, "utf8");
+      const body = raw.indexOf("\n") + 1;
+      const damage = refusal === "padding" ? "\0".repeat(2143) + "\n \t\r\n" : '{"unfinished":\n';
+      writeFileSync(file, raw.slice(0, body) + damage + raw.slice(body));
+    }
+    const file = ctx.sessionManager.getSessionFile();
+    if (!file) throw new Error("No saved checkpoint to compare");
+    before = {
+      checkpoint: checkpoint.id,
+      context: structuredClone(contextOf(ctx)),
+      visible: visibleHistory(SessionManager.open(file)),
+    };
     record(ctx, "before-trim", { checkpoint: checkpoint.id, ...snapshot(ctx) });
   };
   const observeAfter = (_event: unknown, ctx: ExtensionContext): void => {
     if (!before) return;
+    const file = ctx.sessionManager.getSessionFile();
+    if (!file) throw new Error("Checkpoint session file disappeared");
+    const reopened = SessionManager.open(file);
     record(ctx, "after-trim", {
       checkpoint: before.checkpoint, ...snapshot(ctx),
       contextUnchanged: isDeepStrictEqual(before.context, contextOf(ctx)),
+      reopenedContextUnchanged: isDeepStrictEqual(before.context, reopened.buildSessionContext()),
+      visibleHistoryUnchanged: isDeepStrictEqual(before.visible, visibleHistory(reopened)),
     });
     before = undefined;
   };
+  if (refusal === "unsupported") {
+    pi.on("session_start", (_event, ctx) => {
+      Object.defineProperty(ctx.sessionManager, "setSessionFile", { value: undefined });
+    });
+  }
   pi.on("turn_start", observeBefore);
   pi.on("agent_settled", observeBefore);
   register(pi);
