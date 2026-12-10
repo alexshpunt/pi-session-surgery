@@ -1,5 +1,9 @@
 # pi-session-surgery
 
+> **Archived:** Session surgery has moved to [pi-compact](https://github.com/alexshpunt/pi-compact),
+> its maintained successor. Install pi-compact instead of this package; it includes the automatic
+> session trimming and `/session-surgery` command described below.
+
 A Pi extension that keeps long-running sessions small on disk.
 
 Pi rebuilds the context it sends to the model from the newest compaction: the summary plus every
